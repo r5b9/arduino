@@ -2,7 +2,14 @@
 #define WIFI_CONNECTION_H
 
 #include <Arduino.h>
+
+#if defined(ARDUINO_ARCH_RENESAS)
 #include <WiFiS3.h>
+#elif defined(ARDUINO_ARCH_ESP32)
+#include <WiFi.h>
+#else
+#include <WiFi.h>
+#endif
 
 class WiFiConnection {
 public:

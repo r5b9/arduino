@@ -23,12 +23,53 @@
 #define FLUSH_RX     0xE2
 #define NOP_NRF      0xFF
 
+// Expected WeatherPacket version produced by slave firmware.
+#define WEATHER_PACKET_VERSION 1
+
 // Radio parameters from WeatherStationConfig.h — synchronized with transmitter
 // (RADIO_CHANNEL, RADIO_ADDRESS, RADIO_PAYLOAD_LEN, RADIO_RF_SETUP are defined in config)
+static const unsigned int SOFT_SPI_HALF_PERIOD_US = 1;
+
+namespace {
+bool packetLooksValid(const WeatherPacket& packet) {
+    if (packet.version != WEATHER_PACKET_VERSION) {
+        return false;
+    }
+
+    if (packet.rainLevel > 2 || packet.rainIntensity > 1023) {
+        return false;
+    }
+
+    if (packet.climateValid) {
+        if (isnan(packet.temperature) || isnan(packet.humidity)) {
+            return false;
+        }
+        if (packet.temperature < -60.0f || packet.temperature > 85.0f) {
+            return false;
+        }
+        if (packet.humidity < 0.0f || packet.humidity > 100.0f) {
+            return false;
+        }
+    }
+
+    if (packet.pressureValid) {
+        if (isnan(packet.pressure)) {
+            return false;
+        }
+        // Slave sends pressure in mmHg after sea-level adjustment.
+        if (packet.pressure < 500.0f || packet.pressure > 850.0f) {
+            return false;
+        }
+    }
+
+    return true;
+}
+}
 
 GT24DipReceiver::GT24DipReceiver(uint8_t cePin, uint8_t csnPin,
                                  uint8_t sckPin, uint8_t mosiPin, uint8_t misoPin)
-    : _ce(cePin), _csn(csnPin), _sck(sckPin), _mosi(mosiPin), _miso(misoPin) {}
+        : _ce(cePin), _csn(csnPin), _sck(sckPin), _mosi(mosiPin), _miso(misoPin),
+            _rawPayloads(0), _validPackets(0), _invalidPackets(0) {}
 
 // --- Software SPI ---
 
@@ -36,9 +77,12 @@ uint8_t GT24DipReceiver::spiXfer(uint8_t b) {
     uint8_t out = 0;
     for (int8_t i = 7; i >= 0; i--) {
         digitalWrite(_mosi, (b >> i) & 1);
+        delayMicroseconds(SOFT_SPI_HALF_PERIOD_US);
         digitalWrite(_sck, HIGH);
+        delayMicroseconds(SOFT_SPI_HALF_PERIOD_US);
         out = (out << 1) | digitalRead(_miso);
         digitalWrite(_sck, LOW);
+        delayMicroseconds(SOFT_SPI_HALF_PERIOD_US);
     }
     return out;
 }
@@ -100,10 +144,32 @@ bool GT24DipReceiver::begin() {
     flushRx();
     writeReg(NRF_STATUS,  0x70); // clear RX_DR | TX_DS | MAX_RT
 
+    uint8_t cfg = readReg(NRF_CONFIG);
+    uint8_t ch = readReg(RF_CH);
+    uint8_t aw = readReg(SETUP_AW);
+    uint8_t pw = readReg(RX_PW_P1);
+    uint8_t st = readReg(NRF_STATUS);
+
+    Serial.print("[radio] cfg=0x"); Serial.print(cfg, HEX);
+    Serial.print(" ch="); Serial.print(ch);
+    Serial.print(" aw=0x"); Serial.print(aw, HEX);
+    Serial.print(" pw="); Serial.print(pw);
+    Serial.print(" status=0x"); Serial.println(st, HEX);
+
+    bool regOk = (ch == RADIO_CHANNEL && pw == RADIO_PAYLOAD_LEN && aw == 0x03);
+    if (!regOk) {
+        Serial.println("[radio] register readback mismatch (wiring/module issue likely)");
+    }
+
     digitalWrite(_ce, HIGH);     // start listening
     delayMicroseconds(150);
 
-    return true;
+    return regOk;
+}
+
+GT24DipReceiver::DebugCounters GT24DipReceiver::debugCounters() const {
+    DebugCounters c = {_rawPayloads, _validPackets, _invalidPackets};
+    return c;
 }
 
 bool GT24DipReceiver::receive(WeatherPacket& packet) {
@@ -114,6 +180,7 @@ bool GT24DipReceiver::receive(WeatherPacket& packet) {
 
     uint8_t buf[RADIO_PAYLOAD_LEN];
     readPayload(buf, RADIO_PAYLOAD_LEN);
+    ++_rawPayloads;
     writeReg(NRF_STATUS, 1 << 6); // clear RX_DR
 
     // Flush if more data in FIFO
@@ -125,5 +192,31 @@ bool GT24DipReceiver::receive(WeatherPacket& packet) {
     EncryptedWeatherPacket encrypted;
     memcpy(&encrypted.data[0], buf, RADIO_PAYLOAD_LEN);
     RadioEncryption::decrypt(encrypted, packet);
-    return true;
+
+    // Normalize packed bool fields after memcpy/decrypt.
+    packet.isRaining = packet.isRaining ? true : false;
+    packet.climateValid = packet.climateValid ? true : false;
+    packet.pressureValid = packet.pressureValid ? true : false;
+
+    if (packetLooksValid(packet)) {
+        ++_validPackets;
+        return true;
+    }
+
+    // Compatibility fallback for older/plain payload senders.
+    WeatherPacket plain;
+    memset(&plain, 0, sizeof(plain));
+    memcpy(&plain, buf, sizeof(WeatherPacket));
+    plain.isRaining = plain.isRaining ? true : false;
+    plain.climateValid = plain.climateValid ? true : false;
+    plain.pressureValid = plain.pressureValid ? true : false;
+
+    if (packetLooksValid(plain)) {
+        packet = plain;
+        ++_validPackets;
+        return true;
+    }
+
+    ++_invalidPackets;
+    return false;
 }

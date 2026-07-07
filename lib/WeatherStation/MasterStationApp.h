@@ -39,6 +39,8 @@ public:
     void tick();
 
 private:
+    void handleMetricHistorySampling();
+    void handleBacklightFade();
     void setDisplayPowerState(bool enabled, bool showToast);
     void handleDisplayAutoOffTimeout();
     void handleTouchToggle();
@@ -51,10 +53,16 @@ private:
 
     unsigned long _lastReport;
     unsigned long _lastDisplayActivityAt;
+    unsigned long _lastPacketLogAt;
     unsigned long _reportIntervalMs;
     unsigned long _lastPacketReceivedAt;
     unsigned long _offlineTimeoutMs;
+    unsigned long _lastHistorySampleAt;
+    unsigned long _backlightFadeStartedAt;
+    unsigned long _backlightPwmCycleStartUs;
     bool _historyInitialized;
+    bool _backlightFadeActive;
+    bool _displaySleepPending;
     uint16_t _historyHead;
     bool _isDisplayOn;
     bool _hasPacket;

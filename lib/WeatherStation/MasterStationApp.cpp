@@ -5,6 +5,8 @@
 
 namespace {
 const unsigned long TREND_TRIANGLE_HOLD_MS = 20000;
+const unsigned long BACKLIGHT_FADE_DURATION_MS = 2000;
+const unsigned long BACKLIGHT_PWM_PERIOD_US = 1000;
 const float AUTOSCALE_PADDING_RATIO = 0.12f;
 const float AUTOSCALE_MIN_PADDING = 0.5f;
 const float AUTOSCALE_MAX_STEP_RATIO = 0.10f;
@@ -25,35 +27,6 @@ void driveBacklightPin(bool enabled) {
 
 void setBacklightEnabled(bool enabled) {
     driveBacklightPin(enabled);
-}
-
-void fadeBacklightOff() {
-    if (!hasBacklightControl()) {
-        return;
-    }
-
-    // Pin-agnostic fade: software PWM ramp, useful when backlight is on non-PWM pins.
-    const uint8_t steps = 18;
-    const uint8_t pulsesPerStep = 6;
-    const uint16_t pwmPeriodUs = 1000;
-
-    for (int step = steps; step >= 1; --step) {
-        uint16_t onUs = static_cast<uint16_t>((static_cast<uint32_t>(pwmPeriodUs) * step) / steps);
-        uint16_t offUs = static_cast<uint16_t>(pwmPeriodUs - onUs);
-
-        for (uint8_t pulse = 0; pulse < pulsesPerStep; ++pulse) {
-            if (onUs > 0) {
-                driveBacklightPin(true);
-                delayMicroseconds(onUs);
-            }
-            if (offUs > 0) {
-                driveBacklightPin(false);
-                delayMicroseconds(offUs);
-            }
-        }
-    }
-
-    driveBacklightPin(false);
 }
 
 int8_t trendDirection(float current, float previous, float epsilon, bool hasBaseline) {
@@ -186,7 +159,8 @@ void updateClampedAutoScale(
 ) {
     float targetMin = fallbackMin;
     float targetMax = fallbackMax;
-    if (computeHistoryRange(history, valid, head, historySize, targetMin, targetMax)) {
+    bool hasData = computeHistoryRange(history, valid, head, historySize, targetMin, targetMax);
+    if (hasData) {
         float range = targetMax - targetMin;
         float padding = range * AUTOSCALE_PADDING_RATIO;
         if (padding < AUTOSCALE_MIN_PADDING) {
@@ -194,6 +168,10 @@ void updateClampedAutoScale(
         }
         targetMin -= padding;
         targetMax += padding;
+    }
+
+    if (!hasData) {
+        return;
     }
 
     if (!hasScale) {
@@ -225,12 +203,18 @@ bool sampleCompressedHistoryValue(
     const bool* valid,
     uint16_t head,
     int historySize,
+    int sampleStart,
+    int sampleCount,
     int graphColumn,
     int graphWidth,
     float& outValue
 ) {
-    int start = (graphColumn * historySize) / graphWidth;
-    int end = ((graphColumn + 1) * historySize) / graphWidth;
+    if (sampleCount <= 0) {
+        return false;
+    }
+
+    int start = sampleStart + ((graphColumn * sampleCount) / graphWidth);
+    int end = sampleStart + (((graphColumn + 1) * sampleCount) / graphWidth);
     if (end <= start) {
         end = start + 1;
     }
@@ -253,8 +237,8 @@ bool sampleCompressedHistoryValue(
         return false;
     }
 
-    // 24-point smoothing window mapped over full history.
-    int smoothingRadius = historySize / (2 * MasterStationApp::METRIC_COARSE_POINTS);
+    // 24-point smoothing window mapped over the active valid span.
+    int smoothingRadius = sampleCount / (2 * MasterStationApp::METRIC_COARSE_POINTS);
     if (smoothingRadius < 1) {
         smoothingRadius = 1;
     }
@@ -262,11 +246,12 @@ bool sampleCompressedHistoryValue(
     int center = (start + end - 1) / 2;
     int from = center - smoothingRadius;
     int to = center + smoothingRadius;
-    if (from < 0) {
-        from = 0;
+    if (from < sampleStart) {
+        from = sampleStart;
     }
-    if (to >= historySize) {
-        to = historySize - 1;
+    int sampleEnd = sampleStart + sampleCount - 1;
+    if (to > sampleEnd) {
+        to = sampleEnd;
     }
 
     float smoothSum = 0.0f;
@@ -307,12 +292,33 @@ void drawMetricHistoryLine(
     const int bottomY = baselineY;
     const int historySize = MasterStationApp::METRIC_HISTORY_POINTS;
 
+    int firstValid = -1;
+    int lastValid = -1;
+    for (int src = 0; src < historySize; ++src) {
+        int idx = (static_cast<int>(head) + 1 + src) % historySize;
+        if (!valid[idx]) {
+            continue;
+        }
+
+        if (firstValid < 0) {
+            firstValid = src;
+        }
+        lastValid = src;
+    }
+
+    if (firstValid < 0 || lastValid < firstValid) {
+        return;
+    }
+
+    int sampleStart = firstValid;
+    int sampleCount = (lastValid - firstValid) + 1;
+
     bool hasPrevious = false;
     int previousX = 0;
     int previousY = 0;
     for (int col = 0; col < graphWidth; ++col) {
         float value = 0.0f;
-        if (!sampleCompressedHistoryValue(history, valid, head, historySize, col, graphWidth, value)) {
+        if (!sampleCompressedHistoryValue(history, valid, head, historySize, sampleStart, sampleCount, col, graphWidth, value)) {
             hasPrevious = false;
             continue;
         }
@@ -361,10 +367,16 @@ MasterStationApp::MasterStationApp(
     unsigned long offlineTimeoutMs
 ) : _lastReport(0),
     _lastDisplayActivityAt(0),
+    _lastPacketLogAt(0),
     _reportIntervalMs(reportIntervalMs),
     _lastPacketReceivedAt(0),
     _offlineTimeoutMs(offlineTimeoutMs),
+    _lastHistorySampleAt(0),
+    _backlightFadeStartedAt(0),
+    _backlightPwmCycleStartUs(0),
     _historyInitialized(false),
+    _backlightFadeActive(false),
+    _displaySleepPending(false),
     _historyHead(0),
     _isDisplayOn(true),
     _hasPacket(false),
@@ -420,6 +432,12 @@ void MasterStationApp::clearMetricHistory() {
 }
 
 void MasterStationApp::updateMetricHistory(const WeatherPacket& packet, float dewPointC, bool dewPointValid) {
+    unsigned long now = millis();
+
+    if (_historyInitialized && (now - _lastHistorySampleAt) < METRIC_HISTORY_SAMPLE_INTERVAL_MS) {
+        return;
+    }
+
     if (!_historyInitialized) {
         clearMetricHistory();
         _historyInitialized = true;
@@ -431,6 +449,8 @@ void MasterStationApp::updateMetricHistory(const WeatherPacket& packet, float de
         _pressureHistoryValid[_historyHead] = false;
         _dewPointHistoryValid[_historyHead] = false;
     }
+
+    _lastHistorySampleAt = now;
 
     if (packet.climateValid && !isnan(packet.temperature)) {
         _tempHistory[_historyHead] = packet.temperature;
@@ -505,9 +525,11 @@ void MasterStationApp::begin() {
 }
 
 void MasterStationApp::tick() {
+    handleBacklightFade();
     handleTouchToggle();
     handleDisplayAutoOffTimeout();
     handleRadioReceive();
+    handleMetricHistorySampling();
     handlePeriodicReport();
     handleBackendUpdate();
 }
@@ -520,28 +542,47 @@ void MasterStationApp::setDisplayPowerState(bool enabled, bool showToast) {
     _isDisplayOn = enabled;
 
     if (_isDisplayOn) {
+        _backlightFadeActive = false;
+        _displaySleepPending = false;
+        _backlightPwmCycleStartUs = 0;
+
+        // Full controller re-init on wake to avoid rare column/page offset drift.
+        _display.initDisplay();
+        delay(10);
         _display.setPowerSave(0);
         delay(10);
         _display.sendF("c", 0xA6);
         setBacklightEnabled(true);
+        delay(50); // Give backlight time to stabilize before rendering
+
         _display.setContrast(DISPLAY_BRIGHTNESS);
         _display.setDrawColor(1);
         _display.setFontMode(0);
 
         _lastReport = 0; // Force immediate redraw on next tick.
         _lastDisplayActivityAt = millis();
+        handlePeriodicReport(); // Draw immediately to avoid black frame after wake.
         Logger::info("master-station", "Display toggled ON");
         return;
     }
 
-    // Keep the last measured values in display RAM and switch only the backlight off.
+    // Graceful fade, then blank panel data and enter controller power-save mode.
     if (showToast) {
         delay(50);
     }
 
-    fadeBacklightOff();
-    // Keep controller awake to avoid rare ST7565 dark-wake behavior.
-    _display.sendF("c", 0xA6);
+    if (hasBacklightControl()) {
+        _backlightFadeActive = true;
+        _displaySleepPending = true;
+        _backlightFadeStartedAt = millis();
+        _backlightPwmCycleStartUs = micros();
+    } else {
+        _display.clearBuffer();
+        _display.sendBuffer();
+        _display.setPowerSave(1);
+        _display.sendF("c", 0xA6);
+    }
+
     Logger::info("master-station", "Display toggled OFF");
 }
 
@@ -590,7 +631,80 @@ void MasterStationApp::handleRadioReceive() {
         _hasPacket = true;
         _hasSequence = true;
         _lastSequence = packet.sequence;
+
+        unsigned long now = millis();
+        if ((now - _lastPacketLogAt) >= 10000UL) {
+            char msg[160];
+            snprintf(
+                msg,
+                sizeof(msg),
+                "rx seq=%u cv=%u pv=%u rain=%u T=%.2f H=%.2f P=%.2f",
+                static_cast<unsigned>(packet.sequence),
+                static_cast<unsigned>(packet.climateValid),
+                static_cast<unsigned>(packet.pressureValid),
+                static_cast<unsigned>(packet.rainLevel),
+                static_cast<double>(packet.temperature),
+                static_cast<double>(packet.humidity),
+                static_cast<double>(packet.pressure)
+            );
+            Logger::info("master-station", msg);
+            _lastPacketLogAt = now;
+        }
     }
+}
+
+void MasterStationApp::handleMetricHistorySampling() {
+    if (!_hasPacket) {
+        return;
+    }
+
+    if ((millis() - _lastPacketReceivedAt) > _offlineTimeoutMs) {
+        return;
+    }
+
+    bool dewPointValid = false;
+    float dewPointC = NAN;
+    if (_lastPacket.climateValid && !isnan(_lastPacket.temperature) && !isnan(_lastPacket.humidity)) {
+        dewPointC = calculateDewPointC(_lastPacket.temperature, _lastPacket.humidity);
+        dewPointValid = !isnan(dewPointC);
+        if (dewPointValid && fabsf(dewPointC) < 0.05f) {
+            dewPointC = 0.0f;
+        }
+    }
+
+    updateMetricHistory(_lastPacket, dewPointC, dewPointValid);
+}
+
+void MasterStationApp::handleBacklightFade() {
+    if (!_backlightFadeActive || !hasBacklightControl()) {
+        return;
+    }
+
+    unsigned long nowMs = millis();
+    unsigned long elapsedMs = nowMs - _backlightFadeStartedAt;
+    if (elapsedMs >= BACKLIGHT_FADE_DURATION_MS) {
+        driveBacklightPin(false);
+        _backlightFadeActive = false;
+
+        if (_displaySleepPending) {
+            _display.clearBuffer();
+            _display.sendBuffer();
+            _display.setPowerSave(1);
+            _display.sendF("c", 0xA6);
+            _displaySleepPending = false;
+        }
+        return;
+    }
+
+    unsigned long nowUs = micros();
+    if (_backlightPwmCycleStartUs == 0 || (nowUs - _backlightPwmCycleStartUs) >= BACKLIGHT_PWM_PERIOD_US) {
+        _backlightPwmCycleStartUs = nowUs;
+    }
+
+    uint32_t remaining = BACKLIGHT_FADE_DURATION_MS - elapsedMs;
+    uint32_t onUs = (BACKLIGHT_PWM_PERIOD_US * remaining) / BACKLIGHT_FADE_DURATION_MS;
+    uint32_t phaseUs = nowUs - _backlightPwmCycleStartUs;
+    driveBacklightPin(phaseUs < onUs);
 }
 
 void MasterStationApp::handleBackendUpdate() {
@@ -665,8 +779,6 @@ void MasterStationApp::renderPacketOnDisplay(const WeatherPacket& packet) {
             dewPointC = 0.0f;
         }
     }
-
-    updateMetricHistory(packet, dewPointC, dewPointValid);
 
     const int historySize = METRIC_HISTORY_POINTS;
     updateClampedAutoScale(_tempHistory, _tempHistoryValid, _historyHead, historySize, -20.0f, 50.0f, _hasTempScale, _tempScaleMin, _tempScaleMax);
@@ -766,6 +878,25 @@ void MasterStationApp::renderPacketOnDisplay(const WeatherPacket& packet) {
     if (dewPointValid) {
         _prevDewPoint = dewPointC;
         _hasDewPointTrend = true;
+    }
+
+    if ((now - _lastPacketLogAt) >= 10000UL) {
+        char msg[176];
+        snprintf(
+            msg,
+            sizeof(msg),
+            "render seq=%u cv=%u pv=%u rain=%u T=%.2f H=%.2f P=%.2f DP=%s",
+            static_cast<unsigned>(packet.sequence),
+            static_cast<unsigned>(packet.climateValid),
+            static_cast<unsigned>(packet.pressureValid),
+            static_cast<unsigned>(packet.rainLevel),
+            static_cast<double>(packet.temperature),
+            static_cast<double>(packet.humidity),
+            static_cast<double>(packet.pressure),
+            dewPointValid ? "ok" : "na"
+        );
+        Logger::info("master-station", msg);
+        _lastPacketLogAt = now;
     }
 
     _display.sendBuffer();

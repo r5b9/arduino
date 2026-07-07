@@ -79,7 +79,11 @@ const unsigned long DISPLAY_OFFLINE_TIMEOUT_MS = 10000; // 10 seconds
 const int DISPLAY_POWER_PIN = 3;
 
 // Turn display and backlight off after this much touch inactivity (milliseconds).
-const unsigned long DISPLAY_AUTO_OFF_TIMEOUT_MS = 20000; // 20 seconds
+const unsigned long DISPLAY_AUTO_OFF_TIMEOUT_MS = 60000; // 1 minute
+
+// Metric history sampling interval for on-screen graphs (milliseconds).
+// 288 points * 5 minutes = 24 hours visible history.
+const unsigned long METRIC_HISTORY_SAMPLE_INTERVAL_MS = 300000; // 5 minutes
 
 // Optional display backlight control pin.
 // Set to a valid GPIO if panel LED pin is wired to MCU, or -1 if tied directly to VCC.

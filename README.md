@@ -17,30 +17,35 @@ This repository contains an Arduino weather-station sketch and shared local libr
 ## Hardware
 
 - Arduino UNO R4 WiFi (FQBN: `arduino:renesas_uno:unor4wifi`)
+- Arduino Nano (for split slave sketch)
 - Rain sensor module
   - digital output to `D2`
   - analog output to `A0`
-- TTP223 capacitive touch sensor output to `D7`
+- TTP223 capacitive touch sensor output to `D3` (master display toggle)
 - SHT3X temperature/humidity sensor on I2C (`0x44` default address)
 - BMP580 pressure sensor on I2C (`0x46` default address)
 - Station elevation: `129 m` above sea level (used to adjust pressure to sea-level equivalent)
-- I2C LCD (`0x27`, configured as `20x4`)
+- 128x64 ST7565 display (GMG12864-06D, software SPI on master)
+- Optional transistor-switched display backlight on `D2` (master)
 
 ## Behavior
 
-- Reports rain status and intensity every 2 seconds.
-- Shows status on LCD:
-  - row 1: rain raw value and sea-level pressure (`P0`) in `mmHg`
-  - row 2: raining/dry status
-  - row 3: temperature and humidity from SHT3X
-  - row 4: rain classification (`Heavy Rain`, `Light Rain`, `No Rain`)
-- Touching TTP223 toggles LCD backlight ON/OFF.
+- Slave reports weather packet data every 2 seconds.
+- Master receives radio packets and renders a 128x64 dashboard with:
+  - temperature, humidity, pressure, and dew point values
+  - trend arrows for each metric
+  - mini history graphs
+- Graph history is sampled every 5 minutes and spans ~24 hours (`288` points).
+- Touch button toggles display state on master:
+  - OFF path: 2-second backlight dim, blank panel data, then display power-save
+  - ON path: controller re-init and immediate redraw
+- Display auto-off timeout is 1 minute of touch inactivity.
 - Writes structured logs to serial at `115200` baud.
 - Publishes temperature, humidity, rain intensity, and sea-level-adjusted pressure in `mmHg` to ThingSpeak when a backend is configured.
 
 Split-role behavior:
 
-- Master sketch (`weather-station-master`) receives weather packets from radio transport, renders LCD/touch UI, and publishes to ThingSpeak using the existing field mapping.
+- Master sketch (`weather-station-master`) receives weather packets from radio transport, renders ST7565 display/touch UI, and publishes to ThingSpeak using the existing field mapping.
 - Slave sketch (`weather-station-slave`) reads local sensors and transmits framed weather packets over radio transport.
 - Current radio adapter implementation uses framed UART transport as a hardware-agnostic baseline while GT-24-DIP / ML01DP5 module-specific drivers are integrated.
 - Slave sensor wiring is intentionally unchanged from the legacy UNO wiring: rain digital `D2`, rain analog `A0`, SHT3X on I2C `0x44`, BMP580 on I2C default address (`0x46`).

@@ -9,6 +9,12 @@
 //   CE=5, CSN=11, SCK=13, MOSI=12, MISO=4
 class GT24DipReceiver : public IRadioReceiver {
 public:
+    struct DebugCounters {
+        uint32_t rawPayloads;
+        uint32_t validPackets;
+        uint32_t invalidPackets;
+    };
+
     GT24DipReceiver(uint8_t cePin   = 5,
                     uint8_t csnPin  = 11,
                     uint8_t sckPin  = 13,
@@ -17,9 +23,13 @@ public:
 
     bool begin() override;
     bool receive(WeatherPacket& packet) override;
+    DebugCounters debugCounters() const;
 
 private:
     uint8_t _ce, _csn, _sck, _mosi, _miso;
+    uint32_t _rawPayloads;
+    uint32_t _validPackets;
+    uint32_t _invalidPackets;
 
     uint8_t spiXfer(uint8_t b);
     uint8_t readReg(uint8_t reg);
